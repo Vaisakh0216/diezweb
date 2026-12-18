@@ -3,12 +3,13 @@ import { Link } from "react-router-dom";
 import { initials } from "../components/Layout.jsx";
 import { api, fmtDate } from "../api.js";
 import { useAuth } from "../context.jsx";
+import { isAdmin as isAdminUser } from '../roles.js';
 
 export default function EddOverview() {
   const { user } = useAuth();
   const [c, setC] = useState(null);
   const [uploads, setUploads] = useState([]);
-  const isAdmin = user.role === "admin";
+  const isAdmin = isAdminUser(user);
   const [team, setTeam] = useState(null);
   useEffect(() => {
     // admins see the whole team's numbers; officers their own
@@ -81,7 +82,7 @@ export default function EddOverview() {
           <div className="label">Approved</div>
           <div className="value">{v(c?.approved_lr + c?.approved_other)}</div>
         </div>
-        {user.role === "admin" && (
+        {isAdminUser(user) && (
           <div className="card stat" style={{ "--accent": "var(--danger)" }}>
             <div className="label">Unassigned</div>
             <div className="value">{v(c?.unassigned)}</div>

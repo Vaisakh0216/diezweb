@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, fmtDate } from '../api.js';
 import { useAuth, useMeta, useToast } from '../context.jsx';
+import { isAdmin as isAdminUser } from '../roles.js';
 
 const ACCEPT = '.xlsx,.xls,.csv,.ods';
 
@@ -168,7 +169,7 @@ export default function BulkUpload() {
           {!Object.keys(result.perUser).length && <span className="muted">—</span>}
           <div className="row" style={{ marginTop: 20 }}>
             <button className="btn" onClick={reset} id="btn-upload-another">Upload another</button>
-            {user?.role === 'admin'
+            {isAdminUser(user)
               ? <Link className="btn btn-primary" to="/edd/master">Go to Master Data →</Link>
               : <Link className="btn btn-primary" to="/edd/cases">Go to My Work →</Link>}
           </div>

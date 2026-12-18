@@ -1,17 +1,32 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Navigate, useParams } from "react-router-dom";
-import { api, qs, exportCSV } from "../api.js";
-import { useAuth, useMeta, useToast } from "../context.jsx";
+import { qs, exportCSV } from "../api.js";
+import { useApi, useAuth, useMeta, useToast } from "../context.jsx";
 import { Modal } from "../components/ui.jsx";
 import { Remarks, RemarkCount, fmtStamp } from "../components/WorkTable.jsx";
 import { CASE_MODULES } from "../components/Layout.jsx";
 import { ORG } from "../org.js";
+import { ApprovalPdf, SignaturePad } from "../components/VpApproval.jsx";
+import { buildVpLetter, letterMissing } from "../vpLetter.js";
+import { isVp, isAdmin as isAdminUser } from '../roles.js';
 
 /** Tell the sidebar to refresh its case counters */
 export const notifyCasesChanged = () =>
   window.dispatchEvent(new Event("cases:changed"));
 
+// Screenings only: an Assistant Manager can pass a screening on to Haider (the VP). It waits in the VP's queue until
+// the VP decides (True Match / False); nobody else can change the status meanwhile.
+export const TO_VP = "Escalate to Haider";
+// Screenings only: besides True Match / False, the VP can approve or reject an escalated screening. Only the VP can change it afterwards.
+export const VP_DECISIONS = ["Approved by Haider", "Rejected by Haider"];
+export const isVpStatus = (s) => s === TO_VP || VP_DECISIONS.includes(s);
+const isDecided = (c, meta) => meta.decisionStatuses.includes(c.status) || VP_DECISIONS.includes(c.status);
+const ASSISTANT_MANAGER = "Assistant Manager";
+
 const STATUS_CLS = {
+  [TO_VP]: "admin",
+  "Approved by Haider": "done",
+  "Rejected by Haider": "leave",
   "Under Review": "progress",
   "Requested Further Documents": "pending",
   Possible: "pending",
@@ -31,14 +46,25 @@ const NFA = { slug: "no-further-action", name: "No further action" };
 const RED_FLAG = "red-flag";
 const ACTION_PLANS = [...CASE_MODULES.filter((m) => m.slug !== RED_FLAG), NFA];
 const isRedFlag = (u, meta) => u.status === meta.trueMatch && u.module !== "sar";
-const moduleName = (slug) => ACTION_PLANS.find((m) => m.slug === slug)?.name;
+export const moduleName = (slug) => ACTION_PLANS.find((m) => m.slug === slug)?.name;
 const fmtDay = (s) => (s ? fmtStamp(s).split(",")[0] : "");
+
+/** Status badge; an approval by Haider opens its PDF */
+const StatusBadge = ({ c, onPdf }) =>
+  c.status === VP_DECISIONS[0] && c.vp_letter ? (
+    <button type="button" id={`btn-pdf-${c.id}`} className="badge-btn" title="Open the approval PDF" onClick={() => onPdf(c)}>
+      <Badge v={c.status} />
+      <div className="cell-note ok">View PDF</div>
+    </button>
+  ) : (
+    <Badge v={c.status} />
+  );
 
 /* Escalation / hold notes shown under the status */
 function StatusNotes({ c, meta }) {
   const escalated = c.status === meta.escalate && c.escalated_to;
   const decidedAfterEscalation =
-    c.escalated_at && meta.decisionStatuses.includes(c.status);
+    (c.vp_at || c.escalated_at) && meta.decisionStatuses.includes(c.status);
   return (
     <>
       {escalated &&
@@ -53,12 +79,17 @@ function StatusNotes({ c, meta }) {
             ↑ {c.escalated_name} · {fmtDay(c.escalated_at)} · awaiting manager
           </div>
         ))}
+      {c.status === TO_VP && (
+        <div className="cell-note warn">
+          ↑ {c.vp_name} · {fmtDay(c.vp_at)} · awaiting decision
+        </div>
+      )}
       {c.status === meta.possible && (
         <div className="cell-note warn">⏸ On hold until True Match / False</div>
       )}
       {decidedAfterEscalation && (
         <div className="cell-note">
-          ✓ Decided after escalation to {c.escalated_name}
+          ✓ Decided after escalation to {c.vp_name || c.escalated_name}
         </div>
       )}
     </>
@@ -142,7 +173,8 @@ function UboNote() {
   return <div className="ubo-note">Is individual a UBO</div>;
 }
 
-function ReviewModal({ c, managers, onClose, onSaved }) {
+function ReviewModal({ c, managers, screening, onClose, onSaved }) {
+  const api = useApi();
   const meta = useMeta();
   const { user } = useAuth();
   const [f, setF] = useState({
@@ -167,34 +199,46 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
     investigator_rec: (openEsc && c.esc_investigator_rec) || "",
     investigator_rec_other: (openEsc && c.esc_investigator_rec_other) || "",
   });
-  const setE = (k) => (e) => setEsc({ ...esc, [k]: e.target.value });
+  const setE = (k) => ({ target: { value } }) => setEsc((s) => ({ ...s, [k]: value }));
   // Manager mode: an admin opens a case escalated to a manager. The officer's form is shown locked;
   // only the manager recommendation can be entered.
   const managerMode =
-    user.role === "admin" && !!openEsc && c.assigned_to !== user.id;
+    isAdminUser(user) && !!openEsc && c.assigned_to !== user.id;
+  const canPassOn = !!screening && user.title === ASSISTANT_MANAGER;
+  // in manager mode the officer's form is locked: the Status field moves down to the manager's section
+  const passOn = managerMode && canPassOn;
   const [mg, setMg] = useState({
     manager_rec: c.esc_manager_rec || "",
     manager_rec_other: c.esc_manager_rec_other || "",
   });
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const set = (k) => ({ target: { value } }) => setF((s) => ({ ...s, [k]: value }));
 
   // Possible -> False / Escalate to Manager · Escalate to Manager -> False (or the True Match checkbox) after the manager recommends.
   // True Match is never in the list: it is the checkbox below.
   const TM = meta.trueMatch;
   const next = meta.nextStatuses[c.status];
+  const withVp = isVpStatus(c.status); // waiting for the VP, or approved / rejected by the VP
   const statusOptions = (
-    c.status === meta.escalate
+    withVp
+      ? [...new Set([c.status, ...(isVp(user) ? [...VP_DECISIONS, "False"] : [])])]
+      : managerMode
+      ? [meta.escalate]
+      : c.status === meta.escalate
       ? c.esc_manager_rec
         ? meta.caseStatuses.filter((s) => s === meta.escalate || s === "False")
         : [meta.escalate]
       : next
       ? meta.caseStatuses.filter((s) => s === c.status || next.includes(s))
       : meta.caseStatuses
-  ).filter((s) => s !== TM);
+  )
+    .filter((s) => s !== TM)
+    .concat(canPassOn && !withVp ? [TO_VP] : []);
   const tmAllowed =
-    (c.status === meta.escalate && !!c.esc_manager_rec) || c.status === TM;
+    (c.status === meta.escalate && !!c.esc_manager_rec) ||
+    c.status === TM ||
+    (withVp && isVp(user));
   const isTM = f.status === TM;
   const setTM = (on) =>
     setF({
@@ -205,7 +249,14 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
     });
   const isNFA = isTM && f.module === NFA.slug;
   const needReason = f.status === "False";
-  const needManager = f.status === meta.escalate;
+  const passingOn = managerMode && f.status === TO_VP;
+  // Escalate to Haider: the letter follows the form until it is edited
+  const toVp = f.status === TO_VP && !withVp;
+  const [ownLetter, setOwnLetter] = useState(null);
+  const letter = ownLetter ?? buildVpLetter({ company: c.company, ubo: f.is_ubo ? f.matched_party.trim() : "" });
+  const approving = f.status === VP_DECISIONS[0] && c.status !== f.status;
+  const [signature, setSignature] = useState(null);
+  const needManager = f.status === meta.escalate || passingOn; // the officer's report stays visible
 
   const missingOfficer = [
     ["app_type", "Application Type"],
@@ -232,7 +283,10 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
     !esc.investigator_rec_other.trim()
   )
     missingOfficer.push("Recommendation description");
-  const missing = managerMode
+  if (toVp) missingOfficer.push(...letterMissing(letter));
+  const missing = passingOn
+    ? letterMissing(letter)
+    : managerMode
     ? [
         !mg.manager_rec && "Manager recommendation",
         mg.manager_rec === meta.others &&
@@ -295,7 +349,9 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
       const body = {
         ...f,
         module: targetModule || null,
-        ...(needManager ? { escalation: esc } : {}),
+        ...(f.status === meta.escalate ? { escalation: esc } : {}),
+        ...(toVp ? { vp_letter: letter.trim() } : {}),
+        ...(approving ? { vp_signature: signature } : {}),
       };
       const u = await api(`/cases/${c.id}/review`, { method: "PUT", body });
       onSaved(u);
@@ -311,6 +367,28 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
     <label htmlFor={htmlFor}>
       {children} <span className="req">*</span>
     </label>
+  );
+  const statusField = (
+    <div className="field">
+      <Req htmlFor="rv-status">Status</Req>
+      <select
+        id="rv-status"
+        className="input"
+        value={f.status}
+        onChange={set("status")}
+        disabled={isTM}
+      >
+        {isTM && <option>{TM}</option>}
+        {statusOptions.map((o) => (
+          <option key={o}>{o}</option>
+        ))}
+      </select>
+      {isTM && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Set by the True Match checkbox.
+        </span>
+      )}
+    </div>
   );
   return (
     <Modal
@@ -336,10 +414,12 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
             id="btn-save-review"
             className="btn btn-primary"
             disabled={busy || missing.length > 0}
-            onClick={managerMode ? saveManager : save}
+            onClick={managerMode && !passingOn ? saveManager : save}
           >
             {busy
               ? "Saving…"
+              : passingOn
+              ? TO_VP
               : managerMode
               ? "Save manager recommendation"
               : "Save review"}
@@ -361,6 +441,17 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
           or to <b>Escalate to Manager</b> to send it to{" "}
           {managers.map((m) => m.name).join(" or ") || "a manager"} for a
           decision.
+        </div>
+      )}
+      {withVp && (
+        <div className="hold-box">
+          ↑ Escalated to <b>{c.vp_name}</b> by <b>{c.vp_by_name}</b> on{" "}
+          <b>{fmtStamp(c.vp_at)}</b>.{" "}
+          {!isVp(user)
+            ? "Only the VP can change the status."
+            : c.status === TO_VP
+            ? "Record your decision in Status: approve, reject or False. Or tick True Match."
+            : "You can change your decision below."}
         </div>
       )}
       {managerMode && (
@@ -462,26 +553,7 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
             ))}
           </select>
         </div>
-        <div className="field">
-          <Req htmlFor="rv-status">Status</Req>
-          <select
-            id="rv-status"
-            className="input"
-            value={f.status}
-            onChange={set("status")}
-            disabled={isTM}
-          >
-            {isTM && <option>{TM}</option>}
-            {statusOptions.map((o) => (
-              <option key={o}>{o}</option>
-            ))}
-          </select>
-          {isTM && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Set by the True Match checkbox.
-            </span>
-          )}
-        </div>
+        {!passOn && statusField}
 
         {needReason && (
           <div className="field full">
@@ -665,7 +737,9 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
                 <b>True Match</b>
                 <span className="muted">
                   {" "}
-                  · confirmed after the manager’s recommendation
+                  {withVp
+                    ? "· decided by the VP"
+                    : "· confirmed after the manager’s recommendation"}
                   {c.esc_manager_rec
                     ? ` (${recText(
                         meta,
@@ -726,7 +800,8 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
       </fieldset>
       {managerMode && (
         <div className="form-grid mgr-section">
-          <div
+          {passOn && <div className="full">{statusField}</div>}
+          {!passingOn && <div
             className={`field ${
               mg.manager_rec === meta.others ? "" : "full"
             }`}
@@ -747,8 +822,8 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
                 </option>
               ))}
             </select>
-          </div>
-          {mg.manager_rec === meta.others && (
+          </div>}
+          {!passingOn && mg.manager_rec === meta.others && (
             <div className="field">
               <Req htmlFor="rv-mgr-rec-other">Describe the recommendation</Req>
               <input
@@ -764,12 +839,43 @@ function ReviewModal({ c, managers, onClose, onSaved }) {
           )}
         </div>
       )}
+      {toVp && (
+        <div className="field vp-letter">
+          <Req htmlFor="rv-letter">Letter to Haider</Req>
+          <textarea id="rv-letter" className="input" rows={16} maxLength={5000} value={letter} onChange={(e) => setOwnLetter(e.target.value)} />
+          <span className="muted" style={{ fontSize: 12 }}>
+            Check that the wording fits this case before sending.
+            {ownLetter != null && (
+              <>
+                {" "}
+                <a href="#" style={{ color: "var(--primary-2)" }} onClick={(e) => { e.preventDefault(); setOwnLetter(null); }}>
+                  Reset to template
+                </a>
+              </>
+            )}
+          </span>
+        </div>
+      )}
+      {withVp && c.vp_letter && (
+        <div className="field vp-letter">
+          <label>Letter to Haider</label>
+          <pre className="hm-template" id="rv-letter-view">{c.vp_letter}</pre>
+        </div>
+      )}
+      {approving && (
+        <div className="field vp-letter">
+          <label>Signature</label>
+          <p className="muted" style={{ margin: "0 0 8px", fontSize: 13 }}>Approving confirms the recommendation in the letter above.</p>
+          <SignaturePad onChange={setSignature} />
+        </div>
+      )}
     </Modal>
   );
 }
 
 /* ---------- create one ---------- */
-function NewCaseModal({ users, onClose, onCreated }) {
+function NewCaseModal({ users, system, onClose, onCreated }) {
+  const api = useApi();
   const toast = useToast();
   const [f, setF] = useState({ company: "", request_no: "", assigned_to: "" });
   const [err, setErr] = useState("");
@@ -780,7 +886,7 @@ function NewCaseModal({ users, onClose, onCreated }) {
     try {
       const c = await api("/cases", {
         method: "POST",
-        body: { ...f, assigned_to: f.assigned_to || null },
+        body: { ...f, assigned_to: f.assigned_to || null, system },
       });
       toast(
         `${c.request_no} created${
@@ -867,7 +973,7 @@ function NewCaseModal({ users, onClose, onCreated }) {
               ))}
           </select>
           <span className="muted" style={{ fontSize: 12 }}>
-            The case goes to this officer's Cases queue. Its category (True
+            The case goes to this officer's queue. Its category (True
             Match, HM, RF, SAR) is decided after review.
           </span>
         </div>
@@ -877,7 +983,8 @@ function NewCaseModal({ users, onClose, onCreated }) {
 }
 
 /* ---------- bulk upload ---------- */
-function BulkModal({ onClose, onDone }) {
+function BulkModal({ system, onClose, onDone }) {
+  const api = useApi();
   const toast = useToast();
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
@@ -887,6 +994,7 @@ function BulkModal({ onClose, onDone }) {
     const form = new FormData();
     form.append("file", f);
     form.append("commit", commit ? "1" : "0");
+    if (system) form.append("system", system);
     return api("/cases/bulk", { method: "POST", form });
   };
   const pick = async (f) => {
@@ -1051,6 +1159,7 @@ function BulkModal({ onClose, onDone }) {
 
 /* ---------- delete (admin) ---------- */
 function DeleteModal({ list, onClose, onDeleted }) {
+  const api = useApi();
   const toast = useToast();
   const [reason, setReason] = useState("");
   const [err, setErr] = useState("");
@@ -1143,11 +1252,12 @@ function DeleteModal({ list, onClose, onDeleted }) {
 /* ---------- detail ---------- */
 /* Escalation to manager, inside the case: the officer's report + recommendation, and (admin) the mandatory manager recommendation. */
 function EscalationPanel({ c, onUpdated }) {
+  const api = useApi();
   const meta = useMeta();
   const { user } = useAuth();
   const toast = useToast();
   const open = c.status === meta.escalate && !c.esc_decided_at;
-  const canRecommend = user.role === "admin" && open;
+  const canRecommend = isAdminUser(user) && open;
   const [editing, setEditing] = useState(canRecommend && !c.esc_manager_rec);
   const [m, setM] = useState({
     manager_rec: c.esc_manager_rec || "",
@@ -1282,6 +1392,8 @@ function EscalationPanel({ c, onUpdated }) {
                       {c.esc_manager_by_name} · {fmtDay(c.esc_manager_at)}
                     </div>
                   </>
+                ) : c.esc_decided_at ? (
+                  "—"
                 ) : (
                   <span className="badge pending">Awaiting manager</span>
                 )}
@@ -1356,11 +1468,13 @@ function CaseDetail({
   canReview,
   readOnly,
   onReview,
+  onPdf,
   onDelete,
   onClose,
   onRemarks,
   onUpdated,
 }) {
+  const api = useApi();
   const meta = useMeta();
   const [history, setHistory] = useState([]);
   useEffect(() => {
@@ -1408,7 +1522,7 @@ function CaseDetail({
             <span className="tag">
               {moduleName(c.module) || "No action plan"}
             </span>
-            <Badge v={c.status} />
+            <StatusBadge c={c} onPdf={onPdf} />
             <StatusNotes c={c} meta={meta} />
           </div>
           <div className="form-grid" style={{ marginBottom: 16 }}>
@@ -1418,6 +1532,7 @@ function CaseDetail({
                 ? `${c.created_by_name} · ${fmtStamp(c.created_at)}`
                 : fmtStamp(c.created_at)}
             </F>
+            {c.case_type && <F l="Cases">{c.case_type}</F>}
             <F l="Application Type">{c.app_type}</F>
             <F l="BU">{c.bu}</F>
             <F l="World-Check Reference">{c.wc_reference}</F>
@@ -1446,6 +1561,12 @@ function CaseDetail({
             )}
           </div>
           {c.esc_id && <EscalationPanel c={c} onUpdated={onUpdated} />}
+          {c.vp_letter && (
+            <>
+              <h3 className="detail-h">Letter to Haider</h3>
+              <pre className="hm-template">{c.vp_letter}</pre>
+            </>
+          )}
           {c.hm_date && (
             <>
               <h3 style={{ fontSize: 15, margin: "20px 0 10px" }}>
@@ -1518,18 +1639,31 @@ function CaseDetail({
 }
 
 /* ---------- page: /cases (all) and /cases/:view (a module) ---------- */
-export default function Cases() {
+/**
+ * systems (Screenings): one tab per source system above the status tabs. Officers then switch between their own
+ * cases and everyone's (view only) with the officer filter, instead of the My Risk Escalations menu.
+ */
+export default function Cases({ systems }) {
+  const api = useApi();
   const { view = "all" } = useParams();
   const module = CASE_MODULES.find((m) => m.slug === view);
   const { user } = useAuth();
   const meta = useMeta();
   const toast = useToast();
-  const isAdmin = user.role === "admin";
-  // officers: Master Data (/cases) lists every case, view only · My Cases (/cases/mine) lists theirs, to review
-  const isMine = view === "mine" && !isAdmin;
-  const readOnly = !isAdmin && view === "all";
-  const listView = isMine ? "all" : view; // My Cases behaves like Master Data, limited to the officer
-  const defaultScope = isAdmin || readOnly ? "all" : "mine";
+  const isAdmin = isAdminUser(user);
+  // officers: Risk Escalations (/cases) lists every case, view only · My Risk Escalations (/cases/mine) lists theirs, to review
+  const [system, setSystem] = useState(systems?.[0].id);
+  // the VP's Screenings open on what was escalated to them
+  const defaultScope =
+    systems && isVp(user)
+      ? "escalated"
+      : isAdmin || (!systems && view === "all")
+      ? "all"
+      : "mine";
+  const [scope, setScope] = useState(defaultScope);
+  const isMine = !isAdmin && (systems ? scope === "mine" : view === "mine");
+  const readOnly = !isAdmin && (systems ? scope === "all" : view === "all");
+  const listView = isMine ? "all" : view; // My Risk Escalations behaves like the main list, limited to the officer
   const isHm = view === meta.hmSlug;
 
   // All Cases: open (waiting for a decision) | completed (True Match / False) | all · categories: active | false | all
@@ -1537,7 +1671,6 @@ export default function Cases() {
   // Red Flag: a single "All" tab for now (every red-flag case)
   const firstTab = view === RED_FLAG ? "all" : isMine ? "working" : listView === "all" ? "open" : "active";
   const [tab, setTab] = useState(firstTab);
-  const [scope, setScope] = useState(defaultScope);
   const [category, setCategory] = useState(""); // only on All Cases
   const [search, setSearch] = useState("");
   const [cases, setCases] = useState([]);
@@ -1545,7 +1678,8 @@ export default function Cases() {
   const [users, setUsers] = useState([]);
   const [counts, setCounts] = useState(null);
   const [selected, setSelected] = useState([]);
-  const [modal, setModal] = useState(null); // 'new' | 'bulk' | {assign} | {detail} | {review}
+  const [modal, setModal] = useState(null); // 'new' | 'bulk' | {assign} | {detail} | {review} | {pdf}
+  const closePdf = useCallback(() => setModal(null), []);
 
   const apiView = listView === "all" ? category || "all" : view;
   const scopeQ = ["all", "unassigned", "mine", "escalated"].includes(scope)
@@ -1553,12 +1687,12 @@ export default function Cases() {
     : { scope: "all", assignee: scope };
   const load = () => {
     setLoading(true);
-    api("/cases" + qs({ view: apiView, ...scopeQ, tab, search }))
+    api("/cases" + qs({ view: apiView, ...scopeQ, tab, search, system }))
       .then((c) => {
         setCases(c);
         setSelected([]);
         // the user has now seen these cases: clears the sidebar badge for this menu
-        // (not the officers' view-only Master Data: it has no badge and shows other people's cases)
+        // (not the officers' view-only list: it has no badge and shows other people's cases)
         if (c.length && !readOnly)
           api("/cases/seen", { method: "POST", body: { caseIds: c.map((x) => x.id) } })
             .then(() => notifyCasesChanged())
@@ -1568,7 +1702,7 @@ export default function Cases() {
       .finally(() => setLoading(false));
   };
   const loadCounts = () =>
-    api("/cases/counts")
+    api("/cases/counts" + qs({ system }))
       .then(setCounts)
       .catch(() => {});
   const refresh = () => {
@@ -1587,10 +1721,10 @@ export default function Cases() {
   useEffect(() => {
     const t = setTimeout(load, 200);
     return () => clearTimeout(t);
-  }, [apiView, tab, scope, search]);
+  }, [apiView, tab, scope, search, system]);
   useEffect(() => {
     loadCounts();
-  }, [view]);
+  }, [view, system]);
   useEffect(() => {
     api("/users")
       .then(setUsers)
@@ -1612,11 +1746,17 @@ export default function Cases() {
   // escalated and the manager recommendation is recorded: back with the officer
   const backFromManager = (u) =>
     u.status === meta.escalate && !!u.esc_manager_rec && !u.esc_decided_at;
+  // waiting for a manager or for the VP
+  const isWaiting = (u) =>
+    (u.status === meta.escalate && !backFromManager(u)) ||
+    u.status === TO_VP;
   // Completed: decided (True Match / False); for admins also once the manager has recommended
   const isDoneFor = (u) =>
-    meta.decisionStatuses.includes(u.status) || (isAdmin && backFromManager(u));
+    isDecided(u, meta) || (isAdmin && backFromManager(u));
   const onSaved = (u) => {
+    const sameSystem = !systems || u.system === system;
     const stillHere =
+      sameSystem &&
       (listView === "all"
         ? !category ||
           (category === "uncategorised" ? !u.module : u.module === category)
@@ -1625,10 +1765,10 @@ export default function Cases() {
         : u.module === view) &&
       (tab === "all" ||
         (tab === "working"
-          ? !meta.decisionStatuses.includes(u.status) &&
-            (u.status !== meta.escalate || backFromManager(u))
+          ? !isDecided(u, meta) &&
+            !isWaiting(u)
           : tab === "pending"
-          ? u.status === meta.escalate && !backFromManager(u)
+          ? isWaiting(u)
           : tab === "open" || tab === "completed"
           ? (tab === "completed") === isDoneFor(u)
           : (tab === "false") === (u.status === "False")));
@@ -1641,10 +1781,12 @@ export default function Cases() {
       stillHere
         ? `${u.request_no} saved`
         : `${u.request_no} saved and moved to ${
-            isMine
-              ? u.status === meta.escalate && !backFromManager(u)
+            !sameSystem
+              ? systems.find((s) => s.id === u.system)?.label
+              : isMine
+              ? isWaiting(u)
                 ? "Pending"
-                : meta.decisionStatuses.includes(u.status)
+                : isDecided(u, meta)
                 ? "Completed"
                 : "Active"
               : tab === "open"
@@ -1653,7 +1795,7 @@ export default function Cases() {
               ? "Active"
               : u.status === "False"
               ? "False"
-              : moduleName(u.module) || "Cases"
+              : moduleName(u.module) || "Risk Escalations"
           }`
     );
     loadCounts();
@@ -1683,6 +1825,8 @@ export default function Cases() {
   const teamWide = (isAdmin && scope !== "mine") || readOnly;
   const activeCount = !counts
     ? "…"
+    : systems && scope === "escalated"
+    ? counts.all.escalated_open
     : listView === "all"
     ? teamWide
       ? counts[k].open
@@ -1692,12 +1836,13 @@ export default function Cases() {
     : counts[k].mine;
   const exportRows = () =>
     exportCSV(
-      `cases-${view}-${tab}-${new Date().toISOString().slice(0, 10)}.csv`,
+      `${systems ? `screenings-${system}` : `risk-escalations-${view}`}-${tab}-${new Date().toISOString().slice(0, 10)}.csv`,
       cases,
       [
         { label: "Company name", get: (c) => c.company },
         { label: "Service Request", get: (c) => c.request_no },
         { label: "Assigned to", get: (c) => c.assigned_name || "Unassigned" },
+        ...(systems ? [{ label: "Cases", get: (c) => c.case_type }] : []),
         { label: "Action plan", get: (c) => moduleName(c.module) || "" },
         { label: "Reason for no further action", get: (c) => c.nfa_reason },
         { label: "Application Type", get: (c) => c.app_type },
@@ -1731,25 +1876,50 @@ export default function Cases() {
       <div className="page-head">
         <div>
           <div className="crumb">
-            Cases{module?.short ? ` · ${module.short}` : ""}
+            {systems || (!module && !isMine) ? "Modules" : `Risk Escalations${module?.short ? ` · ${module.short}` : ""}`}
           </div>
-          <h1>{module ? module.name : isMine ? "My Cases" : "Master Data"}</h1>
+          <h1>
+            {systems
+              ? "Screenings"
+              : module
+              ? module.name
+              : isMine
+              ? "My Risk Escalations"
+              : "Risk Escalations"}
+          </h1>
           <p>
-            {module
+            {systems && readOnly
+              ? "Every case across the team. View only."
+              : module
               ? module.slug === RED_FLAG
                 ? "Every True Match whose action plan is not SAR. Heightened Monitoring cases also appear here."
                 : `True Match cases with ${module.name} as the action plan.`
               : isMine
               ? "Cases assigned to you. Open a case and complete the review: every field is required."
               : readOnly
-              ? "Every case across the team. View only: your own cases are under My Cases."
+              ? "Every case across the team. View only: your own cases are under My Risk Escalations."
               : isAdmin
-              ? "Create cases and assign them to the team. A confirmed True Match gets an action plan: HM, SAR or no further action, and is listed under Red Flag unless it is SAR."
+              ? null
               : "Cases assigned to you. Open a case and complete the review: every field is required."}
           </p>
         </div>
         <div className="row">
           {readOnly && <span className="badge">🔒 View only</span>}
+          {systems && !isAdmin && (
+            <select
+              id="cs-scope"
+              className="input"
+              style={{ width: "auto" }}
+              value={scope}
+              onChange={(e) => {
+                setScope(e.target.value);
+                setTab(e.target.value === "mine" ? "working" : "open");
+              }}
+            >
+              <option value="mine">Assigned to me</option>
+              <option value="all">All officers</option>
+            </select>
+          )}
           {isAdmin && (
             <select
               id="cs-scope"
@@ -1800,7 +1970,24 @@ export default function Cases() {
         </div>
       </div>
 
-      <div className="tabs">
+      {systems && (
+        <div className="tabs">
+          {systems.map((s) => (
+            <button
+              key={s.id}
+              id={`cs-system-${s.id}`}
+              className={`tab ${system === s.id ? "on" : ""}`}
+              onClick={() => setSystem(s.id)}
+            >
+              <span data-no-i18n>{s.label}</span>{" "}
+              <span className="count">
+                {counts ? counts.systems[s.id][isMine ? "mine" : scope === "escalated" ? "escalated" : "all"] : "…"}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className={systems ? "seg status-seg" : "tabs"}>
         {isMine ? (
           <>
             <button
@@ -1954,7 +2141,7 @@ export default function Cases() {
         )}
 
         {/* key: start each sub-menu scrolled to the first column */}
-        <div className="table-wrap" key={view}>
+        <div className="table-wrap" key={systems ? `${system}-${tab}` : view}>
           <table>
             <thead>
               <tr>
@@ -1971,6 +2158,7 @@ export default function Cases() {
                 )}
                 <th>Company name</th>
                 <th>Service Request</th>
+                {systems && <th>Cases</th>}
                 <th>Assigned to</th>
                 {listView === "all" && <th>Action plan</th>}
                 {isHm && (
@@ -1986,7 +2174,7 @@ export default function Cases() {
                 <th className="th-manual">Matched Individual/Company</th>
                 <th className="th-manual">Alert Category</th>
                 <th className="th-manual">Status</th>
-                <th />
+                {systems && !readOnly ? <th className="col-action">Action</th> : <th />}
               </tr>
             </thead>
             <tbody>
@@ -2026,6 +2214,7 @@ export default function Cases() {
                       <RemarkCount n={c.remark_count} />
                     </div>
                   </td>
+                  {systems && <td>{c.case_type}</td>}
                   <td>
                     {isAdmin ? (
                       <select
@@ -2098,10 +2287,10 @@ export default function Cases() {
                     {c.alert_category || <span className="muted">—</span>}
                   </td>
                   <td>
-                    <Badge v={c.status} />
+                    <StatusBadge c={c} onPdf={(x) => setModal({ pdf: x })} />
                     <StatusNotes c={c} meta={meta} />
                   </td>
-                  <td>
+                  <td className={systems && !readOnly ? "col-action" : undefined}>
                     {canReview(c) && (
                       <button
                         id={`btn-review-${c.id}`}
@@ -2149,12 +2338,13 @@ export default function Cases() {
       {modal === "new" && (
         <NewCaseModal
           users={users}
+          system={system}
           onClose={() => setModal(null)}
           onCreated={refresh}
         />
       )}
       {modal === "bulk" && (
-        <BulkModal onClose={() => setModal(null)} onDone={refresh} />
+        <BulkModal system={system} onClose={() => setModal(null)} onDone={refresh} />
       )}
       {modal?.assign && (
         <Modal
@@ -2215,12 +2405,14 @@ export default function Cases() {
           </div>
         </Modal>
       )}
+      {modal?.pdf && <ApprovalPdf c={modal.pdf} onClose={closePdf} />}
       {detail && (
         <CaseDetail
           c={detail}
           canReview={canReview(detail)}
           readOnly={readOnly && detail.assigned_to !== user.id}
           onReview={() => setModal({ review: detail })}
+          onPdf={(x) => setModal({ pdf: x })}
           onClose={() => setModal(null)}
           onDelete={isAdmin ? () => setModal({ del: [detail] }) : null}
           onUpdated={(u) =>
@@ -2244,6 +2436,7 @@ export default function Cases() {
         <ReviewModal
           c={reviewing}
           managers={managers}
+          screening={!!systems}
           onClose={() => setModal(null)}
           onSaved={onSaved}
         />

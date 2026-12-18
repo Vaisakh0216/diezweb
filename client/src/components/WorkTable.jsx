@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api, qs, fmtDate, exportCSV } from '../api.js';
-import { useAuth, useMeta, useToast } from '../context.jsx';
+import { useApi, useAuth, useMeta, useToast } from '../context.jsx';
 import { Modal, StatusBadge, RiskBadge, MultiSelect } from './ui.jsx';
+import { isAdmin as isAdminUser } from '../roles.js';
 
 /** SQLite UTC "YYYY-MM-DD HH:MM:SS" -> local, readable */
 export const fmtStamp = (s) => {
@@ -13,6 +14,7 @@ export const fmtStamp = (s) => {
  *  base: API path of the case, e.g. `/edd/cases/12` or `/modules/cases/3` */
 /** readOnly: list only, no compose box (view-only Master Data) */
 export function Remarks({ base, onCount, readOnly }) {
+  const api = useApi();
   const { user } = useAuth();
   const toast = useToast();
   const [items, setItems] = useState(null);
@@ -42,7 +44,7 @@ export function Remarks({ base, onCount, readOnly }) {
           <div key={r.id} className={`remark ${r.user_id === user.id ? 'mine' : ''}`}>
             <div className="remark-head">
               <b>{r.user_name || 'Deleted user'}</b>
-              {r.user_role === 'admin' ? <span className="badge admin">Admin</span> : r.user_title && <span className="muted">{r.user_title}</span>}
+              {r.user_role === 'vp' ? <span className="badge admin">VP</span> : r.user_role === 'admin' ? <span className="badge admin">Admin</span> : r.user_title && <span className="muted">{r.user_title}</span>}
               <span className="muted remark-time">{fmtStamp(r.created_at)}</span>
             </div>
             <div className="remark-body">{r.body}</div>
@@ -86,7 +88,7 @@ export function CaseDetail({ c, onClose, onRemarks, onDelete }) {
             {c.is_history ? <span className="badge">History import</span> : null}
           </div>
           <div className="form-grid" style={{ marginBottom: 16 }}>
-            <div><div className="muted">Assigned to</div><b>{c.assigned_name || 'Unassigned'}</b></div>
+            <div><div className="muted">Investigation Officer</div><b>{c.assigned_name || 'Unassigned'}</b></div>
             <div><div className="muted">Salesforce owner</div><b>{c.owner_name || '—'}</b></div>
             <div><div className="muted">Risk rating</div><RiskBadge risk={c.risk_rating} /></div>
             <div><div className="muted">Root cause</div>{c.root_causes.length ? c.root_causes.map((r) => <span key={r} className="tag">{r}</span>) : '—'}</div>
@@ -129,7 +131,7 @@ export default function WorkTable({ tab, scope, onChanged }) {
   const [selected, setSelected] = useState([]);
   const [transfer, setTransfer] = useState(null);
   const [detail, setDetail] = useState(null);
-  const isAdmin = user.role === 'admin';
+  const isAdmin = isAdminUser(user);
   const editable = tab !== 'approved';
 
   const load = () => {
@@ -167,7 +169,7 @@ export default function WorkTable({ tab, scope, onChanged }) {
     { label: 'Risk Rating', get: (c) => c.risk_rating }, { label: 'Root Cause', get: (c) => c.root_causes.join('; ') },
     { label: 'BU', get: (c) => c.bu }, { label: 'Created Date', get: (c) => fmtDate(c.created_date) },
     { label: 'Application Type', get: (c) => c.app_type },
-    { label: 'Status', get: (c) => c.edd_status || 'Open' }, { label: 'Assigned To', get: (c) => c.assigned_name },
+    { label: 'Status', get: (c) => c.edd_status || 'Open' }, { label: 'Investigation Officer', get: (c) => c.assigned_name },
   ]);
 
   return (
@@ -200,7 +202,7 @@ export default function WorkTable({ tab, scope, onChanged }) {
               <th>BU</th>
               <th>Created Date</th>
               <th>Application Type</th>
-              {showAssignee && <th>Assigned to</th>}
+              {showAssignee && <th>Investigation Officer</th>}
               {tab !== 'work' && <th>Status date</th>}
               <th>Status</th>
             </tr>

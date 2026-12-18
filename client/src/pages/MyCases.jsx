@@ -2,10 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { api, qs } from '../api.js';
 import { useAuth } from '../context.jsx';
 import WorkTable from '../components/WorkTable.jsx';
+import { isAdmin as isAdminUser } from '../roles.js';
 
 export default function MyCases() {
   const { user } = useAuth();
-  const isAdmin = user.role === 'admin';
+  const isAdmin = isAdminUser(user);
   const [scope, setScope] = useState('mine');
   const [counts, setCounts] = useState(null);
   const [tab, setTab] = useState('work');

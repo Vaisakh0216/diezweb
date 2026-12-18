@@ -8,6 +8,12 @@ export const RISK_RATINGS = ['High', 'Medium High'];
 export const ROOT_CAUSES = ['Entity', 'Industry', 'Initiation', 'Jurisdiction', 'Nominee Shareholder', 'PEP', 'Suspicious Activities', 'DNFBP', 'Adverse News'];
 export const TITLES = ['Assistant Director', 'Assistant Manager', 'Senior AML Officer', 'AML Officer'];
 
+// Roles: user (officer) < admin (manager) < vp. A VP can do everything an admin can; only a VP manages VP accounts.
+export const ROLES = ['user', 'admin', 'vp'];
+export const VP = 'vp';
+export const VP_TITLE = 'VP'; // fixed title of the VP role, not offered for other roles
+export const isAdminRole = (role) => role === 'admin' || role === VP;
+
 /* ---------- Screening cases ----------
  * Admin creates a case (uncategorised) -> officer reviews -> case is categorised
  * into one of the MODULES (True Match / HM / RF / SAR). */
@@ -145,6 +151,7 @@ export const TEMPLATES = {
 
 // Initial team
 export const TEAM = [
+  { name: 'Haider', email: 'haider@edd.local', title: VP_TITLE, role: VP, duties: APP_TYPES, bus: BUS, aliases: '' },
   { name: 'Yaser', email: 'yaser@edd.local', title: 'Assistant Director', role: 'admin', duties: APP_TYPES, bus: BUS, aliases: '' },
   { name: 'Raneem', email: 'raneem@edd.local', title: 'Assistant Manager', role: 'admin', duties: APP_TYPES, bus: BUS, aliases: '' },
   { name: 'Aditi Mathur', email: 'aditi@edd.local', title: 'Senior AML Officer', role: 'user', duties: APP_TYPES, bus: ['DAFZ', 'DCC'], aliases: 'Aditi Mathur' },

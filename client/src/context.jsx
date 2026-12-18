@@ -4,6 +4,8 @@ import { api, getToken, setToken } from './api.js';
 const AuthCtx = createContext(null);
 const ToastCtx = createContext(() => {});
 const MetaCtx = createContext(null);
+// where the case screens load and save: the server, unless a page provides another source (Screenings)
+const ApiCtx = createContext(api);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -47,4 +49,6 @@ export function ToastProvider({ children }) {
 
 export const useAuth = () => useContext(AuthCtx);
 export const useToast = () => useContext(ToastCtx);
+export const ApiProvider = ApiCtx.Provider;
+export const useApi = () => useContext(ApiCtx);
 export const useMeta = () => useContext(MetaCtx);

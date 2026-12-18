@@ -4,16 +4,19 @@ import { api, qs, fmtDate, exportCSV } from '../api.js';
 import { useAuth, useMeta, useToast } from '../context.jsx';
 import { StatusBadge, RiskBadge, Modal } from '../components/ui.jsx';
 import { CaseDetail, RemarkCount } from '../components/WorkTable.jsx';
+import { SYSTEMS } from './Screenings.jsx';
+import { isAdmin as isAdminUser } from '../roles.js';
 
 export default function MasterData() {
   const meta = useMeta();
   const toast = useToast();
-  const [cases, setCases] = useState([]);
+  const [all, setAll] = useState([]); // both tabs
+  const [system, setSystem] = useState(SYSTEMS[0].id);
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [detail, setDetail] = useState(null);
   const { user } = useAuth();
-  const isAdmin = user.role === 'admin';
+  const isAdmin = isAdminUser(user);
   const [selected, setSelected] = useState([]);
   const [transfer, setTransfer] = useState(null); // { ids, to, reason }
   const [del, setDel] = useState(null); // applications to delete
@@ -21,14 +24,22 @@ export default function MasterData() {
   const [f, setF] = useState({ search: '', bu: '', app_type: '', status: '', risk: '', assignee: params.get('assignee') || '', from: '', to: '' });
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
 
+  // one tab per source system; BU is filtered here, so the tab counts don't depend on it
+  const inSystem = (s) => all.filter((c) => s.bus.includes(c.bu));
+  const tab = SYSTEMS.find((s) => s.id === system);
+  const cases = inSystem(tab).filter((c) => !f.bu || c.bu === f.bu);
+  // a selection never carries over to rows that are no longer shown
+  const switchTo = (id) => { setSystem(id); setSelected([]); setF({ ...f, bu: '' }); };
+
   const loadUsers = () => api('/users').then(setUsers).catch(() => {});
   useEffect(() => { loadUsers(); }, []);
+  const { bu, ...query } = f;
   const load = () => {
     setLoading(true);
-    return api('/edd/master' + qs(f)).then((c) => { setCases(c); setSelected((s) => s.filter((id) => c.some((x) => x.id === id))); })
+    return api('/edd/master' + qs(query)).then((c) => { setAll(c); setSelected((s) => s.filter((id) => c.some((x) => x.id === id))); })
       .catch((e) => toast(e.message, 'error')).finally(() => setLoading(false));
   };
-  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [JSON.stringify(f)]);
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [JSON.stringify(query)]);
 
   // admins select any application (delete); only those still in progress can be assigned / transferred
   const allChecked = cases.length > 0 && cases.every((c) => selected.includes(c.id));
@@ -43,13 +54,13 @@ export default function MasterData() {
     } catch (e) { toast(e.message, 'error'); }
   };
 
-  const exportRows = () => exportCSV(`edd-master-${new Date().toISOString().slice(0, 10)}.csv`, cases, [
+  const exportRows = () => exportCSV(`edd-master-${system}-${new Date().toISOString().slice(0, 10)}.csv`, cases, [
     { label: 'Service Request#', get: (c) => c.request_no }, { label: 'Company Name', get: (c) => c.company }, { label: 'BU', get: (c) => c.bu },
     { label: 'Created Date', get: (c) => fmtDate(c.created_date) }, { label: 'Salesforce Template', get: (c) => c.record_type },
     { label: 'Application Type', get: (c) => c.app_type }, { label: 'Risk Rating', get: (c) => c.risk_rating },
     { label: 'Root Cause', get: (c) => c.root_causes.join('; ') }, { label: 'EDD Status', get: (c) => c.edd_status || 'Open' },
     { label: 'Status Date', get: (c) => fmtDate(c.status_at) }, { label: 'Resubmissions', get: (c) => c.resubmission_count },
-    { label: 'Assigned To', get: (c) => c.assigned_name || 'Unassigned' }, { label: 'Salesforce Owner', get: (c) => c.owner_name },
+    { label: 'Investigation Officer', get: (c) => c.assigned_name || 'Unassigned' }, { label: 'Salesforce Owner', get: (c) => c.owner_name },
   ]);
 
   return (
@@ -59,10 +70,17 @@ export default function MasterData() {
           <p>Every EDD application across all BUs and officers.{isAdmin ? ' Select applications to assign, transfer or delete them.' : ''}</p></div>
         {!isAdmin && <span className="badge">🔒 View only</span>}
       </div>
+      <div className="tabs">
+        {SYSTEMS.map((s) => (
+          <button key={s.id} id={`edd-system-${s.id}`} className={`tab ${system === s.id ? 'on' : ''}`} onClick={() => switchTo(s.id)}>
+            <span data-no-i18n>{s.label}</span> <span className="count">{loading && !all.length ? '…' : inSystem(s).length}</span>
+          </button>
+        ))}
+      </div>
       <div className="card">
         <div className="toolbar">
           <input id="master-search" className="input grow" placeholder="Search request #, company, template…" value={f.search} onChange={set('search')} />
-          <select className="input" value={f.bu} onChange={set('bu')}><option value="">All BUs</option>{meta.bus.map((b) => <option key={b}>{b}</option>)}</select>
+          <select className="input" value={f.bu} id="master-bu" onChange={(e) => { setF({ ...f, bu: e.target.value }); setSelected([]); }}><option value="">All BUs</option>{tab.bus.map((b) => <option key={b}>{b}</option>)}</select>
           <select className="input" value={f.app_type} onChange={set('app_type')}><option value="">All application types</option>{meta.appTypes.map((b) => <option key={b}>{b}</option>)}</select>
           <select className="input" value={f.status} onChange={set('status')}><option value="">All statuses</option><option>Open</option>{meta.eddStatuses.map((b) => <option key={b}>{b}</option>)}</select>
           <select className="input" value={f.risk} onChange={set('risk')}><option value="">All risk</option>{meta.riskRatings.map((b) => <option key={b}>{b}</option>)}</select>
@@ -85,7 +103,7 @@ export default function MasterData() {
           <table>
             <thead><tr>{isAdmin && <th className="col-check"><input type="checkbox" id="edd-select-all" aria-label="Select all" checked={allChecked}
               ref={(el) => el && (el.indeterminate = someChecked)}
-              onChange={() => setSelected(allChecked ? [] : cases.map((c) => c.id))} /></th>}<th>Service Request#</th><th>Company Name</th><th>BU</th><th>Created Date</th><th>Application Type</th><th>Risk</th><th>Root Cause</th><th>Assigned to</th><th>Status</th><th>Status date</th></tr></thead>
+              onChange={() => setSelected(allChecked ? [] : cases.map((c) => c.id))} /></th>}<th>Service Request#</th><th>Company Name</th><th>BU</th><th>Created Date</th><th>Application Type</th><th>Risk</th><th>Root Cause</th><th>Investigation Officer</th><th>Status</th><th>Status date</th></tr></thead>
             <tbody>
               {cases.map((c) => (
                 <tr key={c.id} className={selected.includes(c.id) ? 'selected' : ''}>
@@ -129,9 +147,9 @@ export default function MasterData() {
         </Modal>
       )}
       {detail && <CaseDetail c={detail} onClose={() => setDetail(null)} onDelete={isAdmin ? () => { setDel([detail]); setDetail(null); } : null}
-        onRemarks={(id, n) => setCases((cs) => cs.map((x) => (x.id === id ? { ...x, remark_count: n } : x)))} />}
+        onRemarks={(id, n) => setAll((cs) => cs.map((x) => (x.id === id ? { ...x, remark_count: n } : x)))} />}
       {del && <DeleteApplications list={del} onClose={() => setDel(null)}
-        onDeleted={(ids) => { setCases((cs) => cs.filter((c) => !ids.includes(c.id))); setSelected((s) => s.filter((id) => !ids.includes(id))); loadUsers(); }} />}
+        onDeleted={(ids) => { setAll((cs) => cs.filter((c) => !ids.includes(c.id))); setSelected((s) => s.filter((id) => !ids.includes(id))); loadUsers(); }} />}
     </>
   );
 }

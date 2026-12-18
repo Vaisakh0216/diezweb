@@ -57,7 +57,7 @@ async function auth(req, res, next) {
   } catch { return res.status(401).json({ error: 'Unauthorized' }); }
   next();
 }
-const adminOnly = (req, res, next) => (req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Admin only' }));
+const adminOnly = (req, res, next) => (T.isAdminRole(req.user.role) ? next() : res.status(403).json({ error: 'Admin only' }));
 const logEvent = (case_id, type, detail, by_user, from_user = null, to_user = null) =>
   insert('case_events', { case_id, type, detail: detail ?? null, from_user, to_user, by_user: by_user ?? null, at: now() });
 
@@ -182,6 +182,8 @@ app.get('/api/meta', (req, res) => res.json({
 app.get('/api/users', auth, async (req, res) => {
   const counts = await openLoad();
   const users = await col('users').find().sort({ role: 1, name: 1 }).toArray();
+  // VP first, then admins, then officers
+  users.sort((a, b) => (b.role === T.VP) - (a.role === T.VP));
   res.json(users.map(publicUser).map((u) => ({ ...u, open_cases: counts[u.id] || 0 })));
 });
 
@@ -189,11 +191,23 @@ function validateUser(b, isNew) {
   if (!b.name?.trim()) return 'Name is required';
   if (!/^\S+@\S+\.\S+$/.test(b.email || '')) return 'Valid email is required';
   if (isNew && (!b.password || b.password.length < 6)) return 'Password must be at least 6 characters';
-  if (!['admin', 'user'].includes(b.role)) return 'Invalid role';
-  if (b.title && !T.TITLES.includes(b.title)) return 'Invalid title';
+  if (!T.ROLES.includes(b.role)) return 'Invalid role';
+  if (b.role !== T.VP && b.title && !T.TITLES.includes(b.title)) return 'Invalid title';
   if (!Array.isArray(b.duties) || b.duties.some((d) => !T.APP_TYPES.includes(d))) return 'Invalid duties';
   if (!Array.isArray(b.bus) || b.bus.some((d) => !T.BUS.includes(d))) return 'Invalid business units';
   if (b.status && !['active', 'on_leave'].includes(b.status)) return 'Invalid status';
+  return null;
+}
+const titleOf = (b) => (b.role === T.VP ? T.VP_TITLE : b.title || null);
+/**
+ * VP accounts are managed by a VP only: an admin can neither change one nor hand out the role.
+ * Exception: while there is no VP at all, an admin may set up the first one.
+ */
+async function vpError(me, target, role) {
+  if (target?.role !== T.VP && role !== T.VP) return null;
+  const vps = await col('users').countDocuments({ role: T.VP });
+  if (me.role !== T.VP && vps) return 'Only a VP can manage VP accounts';
+  if (target?.role === T.VP && role !== T.VP && vps === 1) return 'There must be at least one VP';
   return null;
 }
 const dupErr = (e) => (e.code === 11000 ? 'Email already exists' : e.message);
@@ -201,9 +215,11 @@ const dupErr = (e) => (e.code === 11000 ? 'Email already exists' : e.message);
 app.post('/api/users', auth, adminOnly, async (req, res) => {
   const b = req.body; const err = validateUser(b, true);
   if (err) return res.status(400).json({ error: err });
+  const denied = await vpError(req.user, null, b.role);
+  if (denied) return res.status(403).json({ error: denied });
   try {
     const id = await insert('users', {
-      name: b.name.trim(), email: b.email.toLowerCase().trim(), password_hash: bcrypt.hashSync(b.password, 10), role: b.role, title: b.title || null,
+      name: b.name.trim(), email: b.email.toLowerCase().trim(), password_hash: bcrypt.hashSync(b.password, 10), role: b.role, title: titleOf(b),
       duties: b.duties, bus: b.bus, aliases: b.aliases || '', status: b.status || 'active', created_at: now(), escalation_manager: escFlag(b),
     });
     res.status(201).json(await getUser(id));
@@ -214,8 +230,10 @@ app.put('/api/users/:id', auth, adminOnly, async (req, res) => {
   const b = req.body; const err = validateUser(b, false);
   if (err) return res.status(400).json({ error: err });
   const id = +req.params.id;
+  const denied = await vpError(req.user, await col('users').findOne({ id }), b.role);
+  if (denied) return res.status(403).json({ error: denied });
   try {
-    const set = { name: b.name.trim(), email: b.email.toLowerCase().trim(), role: b.role, title: b.title || null, duties: b.duties, bus: b.bus,
+    const set = { name: b.name.trim(), email: b.email.toLowerCase().trim(), role: b.role, title: titleOf(b), duties: b.duties, bus: b.bus,
       aliases: b.aliases || '', status: b.status || 'active', escalation_manager: escFlag(b) };
     if (b.password) set.password_hash = bcrypt.hashSync(b.password, 10);
     await col('users').updateOne({ id }, { $set: set });
@@ -226,6 +244,8 @@ app.put('/api/users/:id', auth, adminOnly, async (req, res) => {
 app.delete('/api/users/:id', auth, adminOnly, async (req, res) => {
   const id = +req.params.id;
   if (id === req.user.id) return res.status(400).json({ error: 'You cannot delete yourself' });
+  const denied = await vpError(req.user, await col('users').findOne({ id }), null);
+  if (denied) return res.status(403).json({ error: denied });
   const open = await col('edd_cases').countDocuments({ assigned_to: id, edd_status: { $ne: 'Approved' } });
   if (open) return res.status(400).json({ error: `User has ${open} open case(s). Transfer them first.` });
   await col('edd_cases').updateMany({ assigned_to: id }, { $set: { assigned_to: null } });
@@ -341,7 +361,7 @@ app.post('/api/edd/upload', auth, upload.single('file'), async (req, res) => {
 });
 
 app.get('/api/edd/uploads', auth, async (req, res) => {
-  const filter = req.user.role === 'admin' ? {} : { uploaded_by: req.user.id };
+  const filter = T.isAdminRole(req.user.role) ? {} : { uploaded_by: req.user.id };
   const [ups, U] = await Promise.all([col('uploads').find(filter).sort({ id: -1 }).limit(30).toArray(), usersById()]);
   res.json(ups.map((u) => ({ ...strip(u), uploaded_by_name: U[u.uploaded_by]?.name ?? null, stats: J(u.stats, {}) })));
 });
@@ -386,7 +406,7 @@ async function query(q, base = {}) {
 }
 
 app.get('/api/edd/my-cases', auth, async (req, res) => {
-  const scope = req.user.role === 'admin' ? req.query.scope : 'mine';
+  const scope = T.isAdminRole(req.user.role) ? req.query.scope : 'mine';
   if (scope === 'all') return res.json(await query(req.query));
   if (scope === 'unassigned') return res.json(await query({ ...req.query, assignee: 'unassigned' }));
   res.json(await query({ ...req.query, assignee: undefined }, { assigned_to: req.user.id }));
@@ -394,7 +414,7 @@ app.get('/api/edd/my-cases', auth, async (req, res) => {
 app.get('/api/edd/master', auth, async (req, res) => res.json(await query(req.query)));
 
 app.get('/api/edd/counts', auth, async (req, res) => {
-  const scope = req.user.role === 'admin' ? req.query.scope : 'mine';
+  const scope = T.isAdminRole(req.user.role) ? req.query.scope : 'mine';
   const f = scope === 'all' ? {} : scope === 'unassigned' ? { assigned_to: null } : { assigned_to: req.user.id };
   const proj = { projection: { edd_status: 1, app_type: 1, resubmission_count: 1, assigned_to: 1 } };
   const [rows, all] = await Promise.all([col('edd_cases').find(f, proj).toArray(), col('edd_cases').find({}, proj).toArray()]);
@@ -471,7 +491,7 @@ app.get('/api/edd/team', auth, adminOnly, async (req, res) => {
 app.patch('/api/edd/cases/:id', auth, async (req, res) => {
   const c = await col('edd_cases').findOne({ id: +req.params.id });
   if (!c) return res.status(404).json({ error: 'Case not found' });
-  if (req.user.role !== 'admin' && c.assigned_to !== req.user.id) return res.status(403).json({ error: 'Not your case' });
+  if (!T.isAdminRole(req.user.role) && c.assigned_to !== req.user.id) return res.status(403).json({ error: 'Not your case' });
   const b = req.body || {};
   const risk = 'risk_rating' in b ? (b.risk_rating || null) : c.risk_rating;
   const roots = 'root_causes' in b ? b.root_causes : J(c.root_causes);
@@ -500,7 +520,7 @@ app.post('/api/edd/cases/transfer', auth, async (req, res) => {
   if (target.status !== 'active') return res.status(400).json({ error: 'Target user is on leave' });
   const list = await col('edd_cases').find({ id: { $in: caseIds.map(Number) } }).toArray();
   // check every case first, so nothing moves if one is not allowed
-  const bad = req.user.role !== 'admin' && list.find((c) => c.assigned_to !== target.id && c.assigned_to !== req.user.id);
+  const bad = !T.isAdminRole(req.user.role) && list.find((c) => c.assigned_to !== target.id && c.assigned_to !== req.user.id);
   if (bad) return res.status(403).json({ error: `Case ${bad.request_no} is not yours` });
   let n = 0;
   for (const c of list) {

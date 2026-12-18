@@ -213,7 +213,7 @@ async function validateReview(c, b) {
 export default function registerCaseRoutes(app, { auth, adminOnly, upload, publicUser, findOwner, historyOf, remarksOf, rx }) {
   const allUsers = async () => (await col('users').find().toArray()).map(publicUser);
   // Everyone may view any case (officers: view-only Master Data); only admins and the assigned officer may change it.
-  const canEdit = (user, c) => user.role === 'admin' || c.assigned_to === user.id;
+  const canEdit = (user, c) => T.isAdminRole(user.role) || c.assigned_to === user.id;
   const loadCase = async (req, res, next) => {
     const c = await getCase(+req.params.id);
     if (!c) return res.status(404).json({ error: 'Case not found' });
@@ -262,7 +262,7 @@ export default function registerCaseRoutes(app, { auth, adminOnly, upload, publi
     else if (q.view === T.RED_FLAG_SLUG) { f.status = T.TRUE_MATCH; f.module = { $ne: T.SAR_SLUG }; }
     else if (T.ACTION_PLANS.includes(q.view)) f.module = q.view;
     // officers: their own cases, or every case (view-only Master Data) with scope=all
-    const isAdm = req.user.role === 'admin';
+    const isAdm = T.isAdminRole(req.user.role);
     const scope = isAdm ? (q.scope || 'all') : q.scope === 'all' ? 'all' : 'mine';
     if (scope === 'mine') f.assigned_to = req.user.id;
     if (scope === 'unassigned') f.assigned_to = null;

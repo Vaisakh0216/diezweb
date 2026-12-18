@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../context.jsx";
 import { api } from "../api.js";
@@ -6,8 +6,10 @@ import Icon from "./Icon.jsx";
 import { ORG } from "../org.js";
 import { ThemeToggle } from "../theme.jsx";
 import LangToggle from "./LangToggle.jsx";
+import QuickSearch from "./QuickSearch.jsx";
+import { isAdmin as isAdminUser } from '../roles.js';
 
-/** Case categories, shown as sub-menus of Cases (slugs match server/terms.js MODULES) */
+/** Case categories, shown as sub-menus of Risk Escalations (slugs match server/terms.js MODULES) */
 export const CASE_MODULES = [
   {
     slug: "heightened-monitoring",
@@ -59,7 +61,8 @@ function NavGroup({
   icon,
   label,
   active,
-  badge,
+  badge, // only while collapsed: the sub-menus carry their own
+  pinnedBadge, // always
   open,
   onToggle,
   children,
@@ -72,6 +75,7 @@ function NavGroup({
           <Icon name={icon} className="nav-icon" />
           <span className="nav-text">{label}</span>
           {!expanded && badge}
+          {pinnedBadge}
         </NavLink>
         {!active && (
           <button
@@ -112,10 +116,17 @@ export default function Layout() {
       document.body.classList.remove("nav-locked");
     };
   }, [navOpen]);
+  // the page body scrolls, not the window: start each page at the top, and focus it so the keyboard can scroll it
+  const mainRef = useRef(null);
+  useEffect(() => {
+    const el = mainRef.current;
+    el.scrollTop = 0;
+    if (!el.contains(document.activeElement)) el.focus({ preventScroll: true });
+  }, [pathname]);
   const inEdd = pathname.startsWith("/edd");
   const inCases = pathname.startsWith("/cases");
   const inReports = pathname.startsWith("/reports");
-  const isAdmin = user.role === "admin";
+  const isAdmin = isAdminUser(user);
   const [groups, setGroups] = useState(readGroups);
   const toggle = (g) =>
     setGroups((s) => {
@@ -148,7 +159,7 @@ export default function Layout() {
         ? "New unassigned cases"
         : "New or updated cases"
       : "New or updated cases assigned to you";
-  // escalation managers: cases waiting for their recommendation (orange badge next to All Cases)
+  // escalation managers: cases waiting for their recommendation (orange badge next to Risk Escalations)
   const escBadge = (user.escalation_manager && cc.all?.awaiting_my_rec) || 0;
   const Count = ({ k }) =>
     n(k) > 0 ? (
@@ -178,6 +189,7 @@ export default function Layout() {
             <small>{ORG.department}</small>
           </div>
         </div>
+        <QuickSearch />
       </header>
       <div
         className="nav-backdrop"
@@ -206,35 +218,42 @@ export default function Layout() {
           <NavLink to="/dashboard" className="nav-item" id="nav-dashboard">
             <Icon name="grid" className="nav-icon" />
             <span className="nav-text">Dashboard</span>
-            <span className="nav-soon">Soon</span>
           </NavLink>
           <div className="nav-label">Modules</div>
+          <NavLink to="/quick-search" className="nav-item" id="nav-quick-search">
+            <Icon name="search" className="nav-icon" />
+            <span className="nav-text">Quick Search</span>
+          </NavLink>
+          <NavLink to="/screenings" className="nav-item" id="nav-screenings">
+            <Icon name="scan" className="nav-icon" />
+            <span className="nav-text">Screenings</span>
+          </NavLink>
           <NavGroup
             id="nav-cases"
             to="/cases"
             icon="folder"
-            label="Cases"
+            label="Risk Escalations"
             active={inCases}
             open={groups.cases}
             onToggle={() => toggle("cases")}
-            badge={<Count k="all" />}
+            badge={!isAdmin && <Count k="all" />}
+            pinnedBadge={
+              <>
+                {escBadge > 0 && (
+                  <span
+                    className="nav-count warn"
+                    title="Escalated to you, waiting for your recommendation"
+                  >
+                    ↑{escBadge}
+                  </span>
+                )}
+                {isAdmin && <Count k="all" />}
+              </>
+            }
           >
-            <Sub to="/cases" end id="nav-cases-all">
-              <span className="nav-text">Master Data</span>
-              {!isAdmin && <span className="nav-soon">View</span>}
-              {escBadge > 0 && (
-                <span
-                  className="nav-count warn"
-                  title="Escalated to you, waiting for your recommendation"
-                >
-                  ↑{escBadge}
-                </span>
-              )}
-              {isAdmin && <Count k="all" />}
-            </Sub>
             {!isAdmin && (
               <Sub to="/cases/mine" id="nav-cases-mine">
-                <span className="nav-text">My Cases</span>
+                <span className="nav-text">My Risk Escalations</span>
                 {cc.all?.mine_working_new > 0 && (
                   <span
                     className="nav-count"
@@ -253,29 +272,24 @@ export default function Layout() {
                 <Count k={m.slug} />
               </Sub>
             ))}
+            <Sub to="/cases/block" id="nav-block">
+              <span className="nav-text">Block</span>
+            </Sub>
           </NavGroup>
           <NavGroup
             id="nav-edd"
-            to="/edd"
+            to="/edd/master"
             icon="shield"
             label="Enhanced Due Diligence"
             active={inEdd}
             open={groups.edd}
             onToggle={() => toggle("edd")}
           >
-            <Sub to="/edd" end id="nav-edd-overview">
-              Overview
-            </Sub>
-            {!isAdmin && (
-              <Sub to="/edd/cases" id="nav-edd-cases">
-                My Work
-              </Sub>
-            )}
-            <Sub to="/edd/upload" id="nav-edd-upload">
-              Bulk Upload
-            </Sub>
             <Sub to="/edd/master" id="nav-edd-master">
               Master Data
+            </Sub>
+            <Sub to="/edd/approval" id="nav-edd-approval">
+              Management Approval
             </Sub>
           </NavGroup>
           <NavGroup
@@ -335,7 +349,7 @@ export default function Layout() {
           </button>
         </div>
       </aside>
-      <main className="main">
+      <main className="main" ref={mainRef} tabIndex={-1}>
         <Outlet />
       </main>
     </div>

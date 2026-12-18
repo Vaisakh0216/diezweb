@@ -3,6 +3,7 @@ import { api } from '../api.js';
 import { useAuth, useMeta, useToast } from '../context.jsx';
 import { Modal } from '../components/ui.jsx';
 import { initials } from '../components/Layout.jsx';
+import { ROLE_LABEL, isAdmin, isVp } from '../roles.js';
 
 const blank = { name: '', email: '', password: '', role: 'user', title: 'AML Officer', duties: [], bus: [], aliases: '', status: 'active' };
 
@@ -52,6 +53,10 @@ export default function Users() {
 
   const shown = users.filter((u) => `${u.name} ${u.email} ${u.title}`.toLowerCase().includes(search.toLowerCase()));
   const allTypes = meta.appTypes;
+  // only a VP manages VP accounts; while there is none, an admin may set up the first one
+  const canGrantVp = isVp(me) || (users.length > 0 && !users.some(isVp));
+  const canManage = (u) => !isVp(u) || isVp(me);
+  const setRole = (role) => setForm({ ...form, role, title: role === 'vp' ? 'VP' : isVp(form) ? meta.titles[0] : form.title });
 
   return (
     <>
@@ -75,7 +80,7 @@ export default function Users() {
                 <tr key={u.id}>
                   <td><div className="row"><div className="avatar">{initials(u.name)}</div><div><div style={{ fontWeight: 600 }}>{u.name}</div><div className="muted" style={{ fontSize: 12 }}>{u.email}</div></div></div></td>
                   <td>{u.title || '—'}</td>
-                  <td><span className={`badge ${u.role === 'admin' ? 'admin' : ''}`}>{u.role}</span>
+                  <td><span className={`badge ${isAdmin(u) ? 'admin' : ''}`}>{ROLE_LABEL[u.role]}</span>
                     {u.escalation_manager && <div style={{ marginTop: 4 }}><span className="tag" title="Receives Escalate to Manager cases">↑ Escalations</span></div>}</td>
                   <td>{u.bus.map((b) => <span key={b} className="tag">{b}</span>)}</td>
                   <td className="col-tags">
@@ -86,11 +91,11 @@ export default function Users() {
                   <td><span className={`badge ${u.status === 'active' ? 'active' : 'leave'}`}>{u.status === 'active' ? 'Active' : 'On leave'}</span></td>
                   <td>{u.open_cases}</td>
                   <td style={{ textAlign: 'right' }}>
-                    <div className="row" style={{ justifyContent: 'flex-end' }}>
+                    {canManage(u) && <div className="row" style={{ justifyContent: 'flex-end' }}>
                       <button className="btn btn-sm" onClick={() => toggleLeave(u)}>{u.status === 'active' ? 'Mark leave' : 'Mark active'}</button>
                       <button className="btn btn-sm" onClick={() => { setForm({ ...u, password: '' }); setError(''); }}>Edit</button>
                       {u.id !== me.id && <button className="btn btn-sm btn-danger" onClick={() => remove(u)}>Delete</button>}
-                    </div>
+                    </div>}
                   </td>
                 </tr>
               ))}
@@ -107,12 +112,13 @@ export default function Users() {
             <div className="field"><label>Full name</label><input id="user-name" className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
             <div className="field"><label>Email</label><input id="user-email" className="input" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></div>
             <div className="field"><label>Title</label>
-              <select id="user-title" className="input" value={form.title || ''} onChange={(e) => setForm({ ...form, title: e.target.value })}>
+              {isVp(form) ? <input id="user-title" className="input" value="VP" disabled /> : <select id="user-title" className="input" value={form.title || ''} onChange={(e) => setForm({ ...form, title: e.target.value })}>
                 {meta.titles.map((t) => <option key={t}>{t}</option>)}
-              </select></div>
+              </select>}</div>
             <div className="field"><label>Role</label>
-              <select id="user-role" className="input" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              <select id="user-role" className="input" value={form.role} onChange={(e) => setRole(e.target.value)}>
                 <option value="user">User (Officer)</option><option value="admin">Admin (Manager)</option>
+                {(canGrantVp || isVp(form)) && <option value="vp">VP (full control)</option>}
               </select>
               {form.role === 'admin' && (
                 <label className="row" style={{ gap: 8, marginTop: 6, color: 'var(--text)', fontSize: 13 }}>
